@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Visor VR</title>
+<meta name="claude:search" content="Visor de realidade mista para VR Box: mostra a câmera do celular em tela dividida, uma metade para cada olho, com mira central e ajuste de distância entre as lentes.">
+<style>
+:root{color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+html,body{margin:0;height:100%;background:#000;color:#e8f4ff;font-family:system-ui,sans-serif}
+#menu{height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:14px;text-align:center;padding:0 20px;box-sizing:border-box}
+h1{margin:0;font-size:1.6rem}p{margin:0;max-width:34ch;line-height:1.4}
+button{font:inherit;font-weight:600;padding:12px 28px;border:0;border-radius:10px;background:#4fd8ff;color:#00222e}
+input{width:min(280px,80%)}
+#erro{color:#ffb4a8}
+canvas{display:none;position:fixed;inset:0;width:100vw;height:100vh;touch-action:none}
+</style></head><body>
+<div id="menu">
+<h1>Visor VR</h1>
+<p>Abra a tampa da frente do VR Box, toque em Entrar e vire o celular de lado.</p>
+<label for="dist">Distância entre os olhos</label>
+<input id="dist" type="range" min="-120" max="80" value="0">
+<button id="pedir">Permitir câmera</button>
+<button id="entrar">Entrar</button>
+<p>Para sair, toque na tela.</p>
+<p id="erro" role="alert"></p>
+</div>
+<canvas id="tela" aria-label="Visão da câmera para os dois olhos"></canvas>
+<video id="video" playsinline muted hidden></video>
+<script>
+const $=id=>document.getElementById(id), tela=$('tela'), video=$('video'), dist=$('dist');
+const cena=document.createElement('canvas'), c=cena.getContext('2d'), S=720;
+cena.width=cena.height=S;
+const mini=document.createElement('canvas'), m=mini.getContext('2d',{willReadFrequently:true});
+mini.width=40;mini.height=30;
+let gl,stream,quadro=0,antes=null,tempo=-1,ox=0,oy=0,alvo=null,desde=0,app='menu',crono=0,pontos=0,moeda={x:200,y:0},perdido=0,mao=null;
+try{dist.value=localStorage.getItem('aj')||0}catch(e){}
+dist.oninput=()=>{try{localStorage.setItem('aj',dist.value)}catch(e){}};
+
+function iniciarGL(){
+  if(gl)return;
+  gl=tela.getContext('webgl');
+  const p=gl.createProgram();
+  [[gl.VERTEX_SHADER,'attribute vec2 a;varying vec2 v;void main(){v=a;gl_Position=vec4(a,0.,1.);}'],
+   [gl.FRAGMENT_SHADER,'precision mediump float;varying vec2 v;uniform sampler2D t;void main(){float r=dot(v,v);vec2 u=v*(0.86+0.22*r)*.5+.5;if(r>1.45||u.x<0.||u.x>1.||u.y<0.||u.y>1.)gl_FragColor=vec4(0.,0.,0.,1.);else gl_FragColor=texture2D(t,u);}']]
+  .forEach(([tipo,src])=>{const s=gl.createShader(tipo);gl.shaderSource(s,src);gl.compileShader(s);gl.attachShader(p,s)});
+  gl.linkProgram(p);gl.useProgram(p);
+  gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+  gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
+  [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T].forEach(k=>gl.texParameteri(gl.TEXTURE_2D,k,gl.CLAMP_TO_EDGE));
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+}
+
+// Descobre quanto a imagem andou, para prender as janelas no lugar sem giroscópio
+function seguir(esc){
+  if(video.currentTime===tempo)return;
+  tempo=video.currentTime;
+  m.drawImage(video,0,0,40,30);
+  const d=m.getImageData(0,0,40,30).data, g=new Uint8Array(1200);
+  for(let i=0;i<1200;i++)g[i]=(d[i*4]+d[i*4+1]*2+d[i*4+2])>>2;
+  if(antes){
+    let melhor=1e9,bx=0,by=0,parado=0;
+    for(let dy=-5;dy<=5;dy++)for(let dx=-6;dx<=6;dx++){
+      let e=0;
+      for(let y=5;y<25;y++)for(let x=6;x<34;x++)e+=Math.abs(g[y*40+x]-antes[(y-dy)*40+x-dx]);
+      if(!dx&&!dy)parado=e;
+      if(e<melhor){melhor=e;bx=dx;by=dy}
+    }
+    if(parado-melhor>1100){ox+=bx*video.videoWidth/40*esc;oy+=by*video.videoHeight/30*esc}
+  }
+  antes=g;
+}
+
+// Rastreamento de mão (MediaPipe): a ponta do indicador vira a mira
+const MP='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+let ia=null,aviso='Carregando a mão...',ultima=0;
+async function carregarMao(){
+  if(ia)return;
+  try{
+    const lib=await import(MP+'/vision_bundle.mjs');
+    ia=await lib.HandLandmarker.createFromOptions(await lib.FilesetResolver.forVisionTasks(MP+'/wasm'),{
+      baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},
+      runningMode:'VIDEO',numHands:1});
+    aviso='';
+  }catch(e){aviso='Mão indisponível (sem internet?)'}
+}
+function verMao(agora,esc){
+  if(!ia||agora-ultima<100)return;
+  ultima=agora;
+  const p=(ia.detectForVideo(video,agora).landmarks[0]||[])[8];
+  mao=p?{x:S/2+(p.x-.5)*video.videoWidth*esc,y:S/2+(p.y-.5)*video.videoHeight*esc}:null;
+}
+
+function botoes(){
+  if(app==='menu')return[
+    {x:-170,y:-90,t:'Relógio',f:()=>app='relogio'},
+    {x:170,y:-90,t:'Cronômetro',f:()=>{app='crono';crono=performance.now()}},
+    {x:-170,y:90,t:'Moedas',f:()=>{app='moedas';pontos=0;sortear()}},
+    {x:170,y:90,t:'Centralizar',f:()=>{ox=oy=0}}];
+  const volta={x:0,y:200,t:'Voltar',f:()=>app='menu'};
+  if(app==='moedas')return[volta,{x:moeda.x,y:moeda.y,t:'$',w:90,f:()=>{pontos++;sortear()}}];
+  return[volta];
+}
+function sortear(){moeda={x:(Math.random()-.5)*700,y:(Math.random()-.6)*300}}
+
+function texto(t,x,y,px){c.font='600 '+px+'px system-ui';c.textAlign='center';c.textBaseline='middle';c.fillStyle='#fff';c.fillText(t,x,y)}
+function caixa(x,y,w,h){c.fillStyle='rgba(8,30,44,.78)';c.strokeStyle='#4fd8ff';c.lineWidth=3;c.beginPath();c.rect(x-w/2,y-h/2,w,h);c.fill();c.stroke()}
+
+function desenhar(agora){
+  const vw=video.videoWidth,vh=video.videoHeight,meio=S/2;
+  if(vw){
+    const esc=Math.max(S/vw,S/vh);
+    c.drawImage(video,meio-vw*esc/2,meio-vh*esc/2,vw*esc,vh*esc);
+    seguir(esc);verMao(agora,esc);
+  }
+  if(aviso)texto(aviso,meio,60,34);
+  const cx=meio+ox,cy=meio+oy;
+  if(app!=='menu'&&app!=='moedas'){
+    caixa(cx,cy,420,180);
+    let t=new Date().toLocaleTimeString('pt-BR');
+    if(app==='crono')t=((agora-crono)/1000).toFixed(1)+' s';
+    texto(t,cx,cy,72);
+  }
+  if(app==='moedas')texto('Moedas: '+pontos,cx,cy-220,44);
+  let sob=null,visivel=false;
+  botoes().forEach(b=>{
+    const w=b.w||300,h=b.w||130,x=cx+b.x,y=cy+b.y;
+    caixa(x,y,w,h);texto(b.t,x,y,42);
+    if(x>0&&x<S&&y>0&&y<S)visivel=true;
+    const p=mao||{x:meio,y:meio};if(Math.abs(x-p.x)<w/2&&Math.abs(y-p.y)<h/2)sob=b;
+  });
+  const nome=sob?app+sob.t:null;
+  if(nome!==alvo){alvo=nome;desde=agora}
+  c.strokeStyle='#fff';c.lineWidth=5;const px=mao?mao.x:meio,py=mao?mao.y:meio;
+  c.beginPath();c.arc(px,py,10,0,7);c.stroke();
+  if(sob){
+    const p=Math.min(1,(agora-desde)/1500);
+    c.strokeStyle='#ffd23f';c.lineWidth=8;c.beginPath();c.arc(px,py,24,-1.57,-1.57+p*6.283);c.stroke();
+    if(p===1){sob.f();desde=agora+600}
+  }
+  // Se tudo sumir de vista por 3 s, traz as janelas de volta
+  if(visivel)perdido=agora;else if(agora-perdido>3000)ox=oy=0;
+
+  const k=Math.min(devicePixelRatio||1,2),W=Math.round(innerWidth*k),H=Math.round(innerHeight*k);
+  if(tela.width!==W||tela.height!==H){tela.width=W;tela.height=H}
+  gl.viewport(0,0,W,H);gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,cena);
+  const lado=Math.round(Math.min(W/2*.92,H*.92));
+  [-1,1].forEach(o=>{
+    const centro=W/2+o*(W*0.206+Number(dist.value)*k);
+    gl.enable(gl.SCISSOR_TEST);gl.scissor(o<0?0:W/2,0,W/2,H);
+    gl.viewport(Math.round(centro-lado/2),Math.round((H-lado)/2),lado,lado);
+    gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+    gl.disable(gl.SCISSOR_TEST);
+  });
+  quadro=requestAnimationFrame(desenhar);
+}
+function sair(){
+  cancelAnimationFrame(quadro);
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  stream=null;tela.style.display='none';$('menu').style.display='flex';
+  if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});
+}
+$('entrar').onclick=async()=>{
+  $('erro').textContent='';
+  try{
+    try{await document.documentElement.requestFullscreen();await screen.orientation.lock('landscape')}catch(e){}
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:640}},audio:false});
+    video.srcObject=stream;await video.play();
+    iniciarGL();carregarMao();antes=null;ox=oy=0;app='menu';perdido=performance.now();
+    $('menu').style.display='none';tela.style.display='block';quadro=requestAnimationFrame(desenhar);
+  }catch(e){
+    sair();
+    $('erro').textContent='A câmera não abriu. Permita a câmera para este app nas configurações do celular.';
+  }
+};
+tela.onclick=sair;
+$('pedir').onclick=async()=>{
+  try{
+    const t=await navigator.mediaDevices.getUserMedia({video:true});
+    t.getTracks().forEach(x=>x.stop());
+    $('erro').textContent='Câmera liberada. Agora toque em Entrar.';
+  }catch(e){
+    $('erro').textContent='Câmera bloqueada ('+e.name+'). Libere em Configurações > Apps > este app > Permissões > Câmera.';
+  }
+};
+</script>
+</body></html>
